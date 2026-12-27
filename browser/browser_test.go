@@ -8,11 +8,15 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
 
 	"github.com/amauryval/goauth/verifier"
 )
@@ -498,6 +502,177 @@ func Test_Flow_Token(t *testing.T) {
 
 		assert.Empty(t, flow.Token(recorder, request))
 		assert.Negative(t, recorder.Result().Cookies()[0].MaxAge)
+	})
+}
+
+// setupRotatingIssuer starts a provider that takes a refresh token once and hands the next one over,
+// as Pocket ID does. It holds each exchange until released, and counts them.
+func setupRotatingIssuer(t *testing.T) (server *httptest.Server, release func(), exchanges *atomic.Int32) {
+	t.Helper()
+
+	exchanges = &atomic.Int32{}
+	held := make(chan struct{})
+	release = sync.OnceFunc(func() { close(held) })
+
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		number := exchanges.Add(1)
+		<-held
+
+		w.Header().Set("Content-Type", "application/json")
+
+		if number > 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+
+			return
+		}
+
+		_, _ = w.Write([]byte(`{"access_token":"a-renewed-token","refresh_token":"the-next-one","token_type":"Bearer","expires_in":3600}`))
+	}))
+	t.Cleanup(server.Close)
+	t.Cleanup(release)
+
+	return server, release, exchanges
+}
+
+// Test_Flow_Token_SharedRenewal pins that a page asking for several things at once does not sign its
+// own visitor out: the requests leave with the same cookie, and the provider honours it once.
+func Test_Flow_Token_SharedRenewal(t *testing.T) {
+	t.Parallel()
+
+	spent := session{AccessToken: "a-spent-token", RefreshToken: "a-refresh-token", Expiry: time.Now().Add(-time.Minute)}
+
+	assertRenewed := func(t *testing.T, flow *Flow, token string, recorder *httptest.ResponseRecorder) {
+		t.Helper()
+
+		assert.Equal(t, "a-renewed-token", token)
+		assert.Equal(t, "the-next-one", readSession(t, flow, recorder).RefreshToken)
+	}
+
+	t.Run("requests arriving together share one renewal", func(t *testing.T) {
+		t.Parallel()
+
+		server, release, exchanges := setupRotatingIssuer(t)
+		flow := setupFlow(t, server, nil)
+		cookie := sealedSession(t, flow, spent)
+
+		const requests = 8
+
+		tokens := make([]string, requests)
+		recorders := make([]*httptest.ResponseRecorder, requests)
+
+		var group sync.WaitGroup
+		for i := range requests {
+			recorders[i] = httptest.NewRecorder()
+
+			group.Go(func() {
+				request := httptest.NewRequest(http.MethodGet, "/", nil)
+				request.AddCookie(cookie)
+				tokens[i] = flow.Token(recorders[i], request)
+			})
+		}
+
+		release()
+		group.Wait()
+
+		assert.EqualValues(t, 1, exchanges.Load())
+
+		for i := range requests {
+			assertRenewed(t, flow, tokens[i], recorders[i])
+		}
+	})
+
+	t.Run("a request arriving just after gets the renewed session", func(t *testing.T) {
+		t.Parallel()
+
+		server, release, exchanges := setupRotatingIssuer(t)
+		release()
+
+		flow := setupFlow(t, server, nil)
+		cookie := sealedSession(t, flow, spent)
+
+		for range 2 {
+			request := httptest.NewRequest(http.MethodGet, "/", nil)
+			request.AddCookie(cookie)
+
+			recorder := httptest.NewRecorder()
+			assertRenewed(t, flow, flow.Token(recorder, request), recorder)
+		}
+
+		assert.EqualValues(t, 1, exchanges.Load())
+	})
+
+	t.Run("a caller that left does not lose the renewal", func(t *testing.T) {
+		t.Parallel()
+
+		server, release, _ := setupRotatingIssuer(t)
+		release()
+
+		flow := setupFlow(t, server, nil)
+
+		gone, leave := context.WithCancel(t.Context())
+		leave()
+
+		request := httptest.NewRequestWithContext(gone, http.MethodGet, "/", nil)
+		request.AddCookie(sealedSession(t, flow, spent))
+
+		recorder := httptest.NewRecorder()
+		assertRenewed(t, flow, flow.Token(recorder, request), recorder)
+	})
+}
+
+func Test_renewals_share(t *testing.T) {
+	t.Parallel()
+
+	renewed := &oauth2.Token{AccessToken: "a-renewed-token"}
+	succeed := func() (*oauth2.Token, error) { return renewed, nil }
+	refuse := func() (*oauth2.Token, error) { return nil, errors.New("out of reach") }
+
+	t.Run("a failure is not remembered", func(t *testing.T) {
+		t.Parallel()
+
+		shared := newRenewals()
+
+		_, err := shared.share("a-refresh-token", refuse)
+		require.Error(t, err)
+
+		token, err := shared.share("a-refresh-token", succeed)
+		require.NoError(t, err)
+		assert.Same(t, renewed, token)
+	})
+
+	t.Run("two refresh tokens are spent apart", func(t *testing.T) {
+		t.Parallel()
+
+		shared := newRenewals()
+
+		_, err := shared.share("one", succeed)
+		require.NoError(t, err)
+
+		_, err = shared.share("another", refuse)
+		require.Error(t, err)
+	})
+
+	t.Run("a renewal is forgotten once its grace is over", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			shared := newRenewals()
+
+			_, err := shared.share("a-refresh-token", succeed)
+			require.NoError(t, err)
+
+			time.Sleep(renewalGrace - time.Second)
+
+			_, err = shared.share("a-refresh-token", refuse)
+			require.NoError(t, err)
+
+			time.Sleep(time.Second)
+
+			_, err = shared.share("a-refresh-token", refuse)
+			require.Error(t, err)
+			assert.Empty(t, shared.entries)
+		})
 	})
 }
 

@@ -100,6 +100,7 @@ type Flow struct {
 	origin          string
 	revocationURL   string
 	sealer          *sealer
+	renewals        *renewals
 	insecureCookies bool
 	postLoginPath   string
 	postLogoutURL   string
@@ -168,6 +169,7 @@ func New(config Config) (*Flow, error) {
 		origin:          origin,
 		revocationURL:   config.Endpoints.Revocation,
 		sealer:          sealer,
+		renewals:        newRenewals(),
 		insecureCookies: config.InsecureCookies,
 		postLoginPath:   postLogin,
 		postLogoutURL:   config.PostLogoutURL,

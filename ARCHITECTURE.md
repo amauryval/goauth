@@ -77,7 +77,9 @@ authorization code flow with PKCE and holds the tokens; this module only verifie
 
     What it holds is what it reads: the two tokens, and the ID token only because a provider wants
     it back as a logout hint. It carries no lifetime of its own — how long a sign in stays good is
-    how long the provider keeps honouring the refresh token. The module holds exactly one cookie
+    how long the provider keeps honouring the refresh token. A refresh token is spent once: the
+    requests presenting it together, or within a minute, share the renewal, kept in memory. The
+    module holds exactly one cookie
     secret; replacing it signs every session out at once, rather than keeping a list of retired
     ones around to prune later. Cookie names, paths and the SameSite
     policy are not settings, because nothing needed them to be.

@@ -1,6 +1,7 @@
 package browser
 
 import (
+	"context"
 	"crypto/subtle"
 	"net/http"
 	"time"
@@ -38,7 +39,9 @@ func (f *Flow) Token(w http.ResponseWriter, r *http.Request) string {
 		return ""
 	}
 
-	renewed, err := f.refresh(r, current)
+	renewed, err := f.renewals.share(current.RefreshToken, func() (*oauth2.Token, error) {
+		return f.refresh(r, current)
+	})
 	if err != nil {
 		f.logger.Warn("auth: the session could not be renewed", "error", err)
 		f.clear(w, sessionCookie)
@@ -67,8 +70,12 @@ func (f *Flow) expiring(current session) bool {
 }
 
 // refresh spends the refresh token for a new access token.
+//
+// It outlives the request that asked for it: others may be waiting for the same renewal, and a
+// provider that rotated the token while its caller was leaving would have spent it for nobody.
+// The bounded client is what ends it.
 func (f *Flow) refresh(r *http.Request, current session) (*oauth2.Token, error) {
-	source := f.oauth2.TokenSource(f.providerContext(r.Context()), &oauth2.Token{
+	source := f.oauth2.TokenSource(f.providerContext(context.WithoutCancel(r.Context())), &oauth2.Token{
 		AccessToken:  current.AccessToken,
 		RefreshToken: current.RefreshToken,
 		Expiry:       current.Expiry,

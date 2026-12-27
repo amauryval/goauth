@@ -183,6 +183,10 @@ A session carries no expiry of its own. How long a sign in stays good is how lon
 keeps honouring the refresh token, and how quickly it stops is the issuer being asked about the
 token. Set the session length at the provider, where it is decided.
 
+Requests leaving together with a spent access token share one renewal, so that a provider rotating
+its refresh tokens is not handed the same one twice. Instances do not share it between them: behind
+a load balancer, keep a visitor on one instance.
+
 The session cookie is `HttpOnly`, `Secure` and `SameSite=Lax`, and holds the tokens sealed with
 AES-GCM — the browser can present it but never read it. `SameSite=Lax` is the tightest setting the
 flow works under, since the provider returns the browser by a top-level navigation. That leaves
